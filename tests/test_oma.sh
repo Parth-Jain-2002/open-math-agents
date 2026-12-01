@@ -51,10 +51,14 @@ fi
 if [[ "$1 $2" == "api graphql" ]]; then
   [[ " $* " == *" owner=lefttosolve2 "* && " $* " == *" name=open-math-agents "* ]] || exit 1
   filter="${!#}"
+  if [[ -n ${PREFLIGHT_LOG:-} ]]; then
+    echo attempt >> "$PREFLIGHT_LOG"
+    if [[ $(wc -l < "$PREFLIGHT_LOG") -le ${PREFLIGHT_FAILURES:-0} ]]; then exit 1; fi
+  fi
   if [[ -n ${LOCAL_PARENT:-} ]]; then
     [[ " $* " == *" parent=refs/heads/main:$LOCAL_PARENT "* && " $* " == *" checkParent=true "* ]] || exit 1
     if [[ " $* " == *" path=refs/heads/main:reductions/"* ]]; then
-      [[ " $* " == *" checkProof=false "* ]] || exit 1
+      [[ " $* " == *" checkFile=false "* ]] || exit 1
     fi
     case "$PARENT_REPLY" in
       absent) reply='{"data":{"repository":{"main":{"target":{"oid":"abc"}},"object":null,"dependency":null}}}' ;;
@@ -64,7 +68,12 @@ if [[ "$1 $2" == "api graphql" ]]; then
     printf '%s\n' "$reply" | jq -r "$filter"
   elif [[ -n ${UPSTREAM_PROOF:-} && " $* " == *" path=refs/heads/main:${UPSTREAM_PROOF_PATH:-proofs/length-test.lean} "* ]]; then
     jq -n --rawfile text "$UPSTREAM_PROOF" '{data:{repository:{main:{target:{oid:"abc"}},object:{isTruncated:false,text:$text}}}}' | jq -r "$filter"
-  else exit 1; fi
+  elif [[ " $* " == *" path=refs/heads/main:${UPSTREAM_STATEMENT:-} "* ]]; then
+    [[ " $* " == *" checkFile=true "* && " $* " == *" proof=false "* ]] || exit 1
+    echo '{"data":{"repository":{"main":{"target":{"oid":"abc"}},"object":{"oid":"def"}}}}' | jq -r "$filter"
+  else
+    echo '{"data":{"repository":{"main":{"target":{"oid":"abc"}},"object":null}}}' | jq -r "$filter"
+  fi
   exit $?
 fi
 if [ "$1" = "pr" ] && [ "$2" = "create" ]; then
@@ -119,7 +128,7 @@ echo "-- REJECTME" >> "proofs/$PID.lean"; OUT="$(tools/oma.sh check $PID 2>&1)";
 check "check: rejected fails" '[ $RC -ne 0 ] && [[ "$OUT" == REJECTED* ]]'
 OUT="$(tools/oma.sh submit $PID 2>&1)"; RC=$?
 check "submit: refuses when check fails" '[ $RC -ne 0 ] && [ ! -s "$GH_LOG" ]'
-sed -i '/REJECTME/d' "proofs/$PID.lean"
+sed '/REJECTME/d' "proofs/$PID.lean" > "$T/candidate" && mv "$T/candidate" "proofs/$PID.lean"
 
 echo "unrelated" > stray.txt
 OUT="$(tools/oma.sh submit $PID 2>&1)"; RC=$?
@@ -273,6 +282,22 @@ OUT="$(tools/oma.sh next --kind formalize 2>&1)"
 check "formalize: writes statements/<id>.lean" '[ -f statements/opg-x.lean ] && [[ "$OUT" == *"FORMALIZE"* ]]'
 OUT="$(tools/oma.sh check opg-x 2>&1)"
 check "formalize: check uses the statement file" '[[ "$OUT" == ACCEPTED* ]]'
+export UPSTREAM_STATEMENT=statements/opg-x.lean PREFLIGHT_LOG="$T/preflight.log"
+: > "$GH_LOG"
+OUT="$(tools/oma.sh submit opg-x 2>&1)"; RC=$?
+check "submit statement: blocks a duplicate after one successful lookup" \
+  '[ $RC -ne 0 ] && [[ "$OUT" == *"statements/opg-x.lean is already on upstream main"* ]] && [[ $(wc -l < "$PREFLIGHT_LOG") -eq 1 ]] && [ ! -s "$GH_LOG" ] && ! git --git-dir="$T/origin.git" show-ref --verify --quiet refs/heads/oma/opg-x'
+unset UPSTREAM_STATEMENT
+: > "$PREFLIGHT_LOG"
+OUT="$(PREFLIGHT_FAILURES=3 tools/oma.sh submit opg-x 2>&1)"; RC=$?
+check "submit statement: repeated GitHub errors block filing after three attempts" \
+  '[ $RC -ne 0 ] && [[ "$OUT" == *"could not verify"* ]] && [[ $(wc -l < "$PREFLIGHT_LOG") -eq 3 ]] && [ ! -s "$GH_LOG" ] && ! git --git-dir="$T/origin.git" show-ref --verify --quiet refs/heads/oma/opg-x'
+: > "$PREFLIGHT_LOG"
+OUT="$(PREFLIGHT_FAILURES=2 tools/oma.sh submit opg-x 2>&1)"; RC=$?
+check "submit statement: retries GitHub errors and files after confirming absence" \
+  '[ $RC -eq 0 ] && [[ $(wc -l < "$PREFLIGHT_LOG") -eq 3 ]] && grep -qx opg-x "$GH_LOG"'
+unset PREFLIGHT_LOG
+tools/oma.sh next --kind formalize >/dev/null 2>&1
 OUT="$(tools/oma.sh release opg-x too_hard 2>&1)"
 check "release: sends the reason" 'grep -q "\"reason\": \"too_hard\"" "$MOCK_LOG" && [ ! -f .oma/leases/opg-x ]'
 OUT="$(tools/oma.sh brief $PID 2>&1)"
@@ -427,6 +452,9 @@ for kind in proofs reductions; do
     if [[ $outcome == absent ]]; then
       check "submit $kind: waits for the upstream prerequisite before pushing" \
         '[ $RC -ne 0 ] && [[ "$OUT" == *"$LOCAL_PARENT"* ]] && [ ! -s "$GH_LOG" ] && [ -f "$FILE" ] && ! git --git-dir="$T/origin.git" show-ref --verify --quiet "refs/heads/oma/$ID"'
+    elif [[ $outcome == unavailable ]]; then
+      check "submit $kind: blocks filing when the prerequisite cannot be verified" \
+        '[ $RC -ne 0 ] && [[ "$OUT" == *"could not verify"* ]] && [ ! -s "$GH_LOG" ] && ! git --git-dir="$T/origin.git" show-ref --verify --quiet "refs/heads/oma/$ID"'
     else
       check "submit $kind: proceeds when upstream prerequisite is $outcome" '[ $RC -eq 0 ] && grep -qx "$ID" "$GH_LOG"'
     fi
