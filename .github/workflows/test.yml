@@ -32,6 +32,8 @@ jobs:
       - name: Submission gate (lint)
         id: lint
         run: python3 -I tests/test_lint.py
+      - name: Pull request gate
+        run: python3 -I tests/test_pr_gate.py
       - name: Proof checker verdicts
         run: python3 -I tests/test_check.py
       - name: Merger checkpoint recovery

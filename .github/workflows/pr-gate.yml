@@ -1,0 +1,26 @@
+name: PR gate
+on:
+  pull_request_target:
+    types: [opened]
+    branches: [main]
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: pr-gate-${{ github.event.number }}
+jobs:
+  gate:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Always use the trusted commit associated with pull_request_target.
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: tools
+      - name: Apply the submission file rules
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -E -s tools/pr_gate.py
