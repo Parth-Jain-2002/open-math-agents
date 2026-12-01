@@ -67,7 +67,11 @@ if [[ "$1 $2" == "api graphql" ]]; then
     esac
     printf '%s\n' "$reply" | jq -r "$filter"
   elif [[ -n ${UPSTREAM_PROOF:-} && " $* " == *" path=refs/heads/main:${UPSTREAM_PROOF_PATH:-proofs/length-test.lean} "* ]]; then
-    jq -n --rawfile text "$UPSTREAM_PROOF" '{data:{repository:{main:{target:{oid:"abc"}},object:{isTruncated:false,text:$text}}}}' | jq -r "$filter"
+    [[ " $* " == *" checkFile=true "* && " $* " == *" proof=true "* ]] || exit 1
+    jq -n --rawfile text "$UPSTREAM_PROOF" --arg sha "${UPSTREAM_GRAPHQL_MAIN:-abc}" \
+      --arg mode "${UPSTREAM_TEXT_MODE:-full}" '{data:{repository:{main:{target:{oid:$sha}},object:{
+        __typename:"Blob",isTruncated:($mode == "truncated"),text:(if $mode == "null" then null else $text end)
+      }}}}' | jq -r "$filter"
   elif [[ " $* " == *" path=refs/heads/main:${UPSTREAM_STATEMENT:-} "* ]]; then
     [[ " $* " == *" checkFile=true "* && " $* " == *" proof=false "* ]] || exit 1
     echo '{"data":{"repository":{"main":{"target":{"oid":"abc"}},"object":{"oid":"def"}}}}' | jq -r "$filter"
@@ -143,7 +147,7 @@ check "submit: lease forgotten" '[ ! -f .oma/leases/$PID ]'
 
 # The branch was pushed. The PR creation response was lost before the client
 # could tell whether GitHub created it. Retry both outcomes on the same head.
-for outcome in created missing closed merged merged-on-main merged-settled merged-deleted edited edited-statement; do
+for outcome in created missing closed merged merged-on-main merged-settled merged-deleted merged-truncated edited edited-statement; do
   id="retry-$outcome"; file="proofs/$id.lean"; branch="refs/heads/oma/$id"
   if [[ $outcome == missing || $outcome == edited-statement ]]; then mkdir -p statements; file="statements/$id.lean"; fi
   printf 'theorem retry : True := trivial\n' > "$file"
@@ -189,8 +193,16 @@ for outcome in created missing closed merged merged-on-main merged-settled merge
       git --git-dir="$T/origin.git" update-ref refs/heads/main "$tip"
       git --git-dir="$T/origin.git" update-ref -d "$branch"
     fi
-    OUT=$(UPSTREAM_PROOF="$proof_on_main" UPSTREAM_PROOF_PATH="$file" CLOSED_PR_TIP="$tip" EXISTING_PR_FILE="$file" \
-      CLOSED_PR_STATE="${outcome%%-*}" tools/oma.sh submit "$id" 2>&1); RC=$?
+    if [[ $outcome == merged-truncated ]]; then
+      OUT=$(UPSTREAM_PROOF="$file" UPSTREAM_PROOF_PATH="$file" UPSTREAM_TEXT_MODE=null \
+        UPSTREAM_GRAPHQL_MAIN="$(git rev-parse "$tip^")" CLOSED_PR_TIP="$tip" EXISTING_PR_FILE="$file" \
+        CLOSED_PR_STATE=merged tools/oma.sh submit "$id" 2>&1); RC=$?
+      check "submit: an unreadable proof still allows recovery of its merged receipt" \
+        '[[ $RC == 0 && "$OUT" == *"/pull/4242"* && ! -f ".oma/leases/$id" ]]'
+    else
+      OUT=$(UPSTREAM_PROOF="$proof_on_main" UPSTREAM_PROOF_PATH="$file" CLOSED_PR_TIP="$tip" EXISTING_PR_FILE="$file" \
+        CLOSED_PR_STATE="${outcome%%-*}" tools/oma.sh submit "$id" 2>&1); RC=$?
+    fi
     check "submit ($outcome): reports the terminal PR without creating another" '[[ "$OUT" == *"/pull/4242"* && ! -s "$GH_LOG" ]]'
     if [[ $outcome == closed ]]; then
       check "submit: a closed, unmerged PR keeps its candidate and lease" '[[ $RC != 0 && -f ".oma/leases/$id" && $(git hash-object "$file") == "$blob" ]]'
@@ -395,7 +407,14 @@ git add still-staged.txt
 INDEX_BEFORE=$(git write-tree)
 printf '%080d\n' 0 > proofs/length-test.lean
 echo 33333333-3333-3333-3333-333333333333 > .oma/leases/length-test
-OUT="$(tools/oma.sh submit length-test 2>&1)"; RC=$?
+missing_main=$(printf '%040d' 0 | tr 0 f)
+OUT="$(UPSTREAM_TEXT_MODE=null UPSTREAM_GRAPHQL_MAIN="$missing_main" tools/oma.sh submit length-test 2>&1)"; RC=$?
+check "submit: an unavailable fallback snapshot blocks filing" \
+  '[ $RC -ne 0 ] && [[ "$OUT" == *"Git could not read proofs/length-test.lean"* ]] && [ ! -s "$GH_LOG" ] && ! git --git-dir="$T/origin.git" show-ref --verify --quiet refs/heads/oma/length-test'
+export PREFLIGHT_LOG="$T/large-proof-graphql"
+OUT="$(UPSTREAM_TEXT_MODE=truncated UPSTREAM_GRAPHQL_MAIN="$UPSTREAM_MAIN" tools/oma.sh submit length-test 2>&1)"; RC=$?
+check "submit: a truncated proof uses Git after one GraphQL response" '[ "$(wc -l < "$PREFLIGHT_LOG")" -eq 1 ]'
+unset PREFLIGHT_LOG
 check "submit: a qualifying shorter proof from a stale fork modifies one upstream file" \
   '[ $RC -eq 0 ] && grep -qx length-test "$GH_LOG" && [ "$(git --git-dir="$T/origin.git" rev-parse oma/length-test^)" = "$UPSTREAM_MAIN" ] && [ "$(git --git-dir="$T/origin.git" diff --name-status "$UPSTREAM_MAIN" oma/length-test)" = "$(printf "M\tproofs/length-test.lean")" ]'
 check "submit: the checkout, staged work, candidate file and fork main are preserved" \
@@ -413,7 +432,7 @@ OUT="$(tools/oma.sh submit length-test 2>&1)"; RC=$?
 check "submit: an existing one-file PR is corrected on the same branch without opening another PR" \
   '[ $RC -eq 0 ] && [[ "$OUT" == *"Submitted to https://github.com/lefttosolve2/open-math-agents/pull/4242"* ]] && [ ! -s "$GH_LOG" ] && [ "$(git --git-dir="$T/origin.git" rev-parse oma/length-test^)" = "$UPSTREAM_MAIN" ]'
 EXISTING_PR_TIP=$(git --git-dir="$T/origin.git" rev-parse oma/length-test)
-OUT="$(tools/oma.sh submit length-test 2>&1)"; RC=$?
+OUT="$(UPSTREAM_TEXT_MODE=null UPSTREAM_GRAPHQL_MAIN="$UPSTREAM_MAIN" tools/oma.sh submit length-test 2>&1)"; RC=$?
 check "submit: retrying the same shorter proof preserves its head and existing checks" \
   '[ $RC -eq 0 ] && [ "$(git --git-dir="$T/origin.git" rev-parse oma/length-test)" = "$EXISTING_PR_TIP" ] && [ ! -s "$GH_LOG" ]'
 
