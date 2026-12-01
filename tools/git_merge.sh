@@ -75,6 +75,10 @@ RACE="fetch first|non-fast-forward|failed to update ref|cannot lock|incorrect ol
 # just sent; if it is not there, retry the same request on the live main (a few times) instead of handing a whole group
 # back to one-by-one merges or turning a merge into a single-parent commit that closes the pull request.
 REFS_FAIL="fatal error in commit_refs"
+# A push or fetch that GitHub leaves hanging must not hold the main lock until every waiting slot hits its 900 s limit
+# (1 Dec 11:12-11:36: a group push hung ~20 min, every slot timed out, then the push landed). Bounded here; a timed-out
+# push is treated like a lost answer: confirmed against live main, else retried or handed back.
+PUSH_TIMEOUT=150 FETCH_TIMEOUT=90
 refs_landed() {  # $1: the commit just pushed. True when main is exactly that commit now.
   local live
   live=$(timeout 15 $G ls-remote --refs origin refs/heads/main 2>/dev/null | cut -f1) || return 1
@@ -83,11 +87,11 @@ refs_landed() {  # $1: the commit just pushed. True when main is exactly that co
 
 # The one-by-one merge (v1), used when the group commit hands a request back.
 merge_alone() {
-  local TRY C OUT MAIN CHANGES TREE RES
+  local TRY C OUT MAIN CHANGES TREE RES PRC
   for TRY in 1 2 3 4 5 6 7 8 9 10; do
     flock -w 900 8 || fail "main locked"
     writer_pacing_ready || fail "writer cooldown" 3
-    $G fetch -q --no-tags --depth 1 origin main || { flock -u 8; sleep 5; continue; }
+    timeout -k 5 "$FETCH_TIMEOUT" $G fetch -q --no-tags --depth 1 origin main || { flock -u 8; sleep 5; continue; }
     MAIN=$($G rev-parse FETCH_HEAD)
     if $G cat-file -e "$MAIN:$FPATH" 2>/dev/null; then
       [ "$MODE" = replace ] || fail "already on main" 2
@@ -101,7 +105,14 @@ merge_alone() {
     CHANGES=$($G diff-tree -r --name-status "$MAIN" "$TREE")
     [ "$CHANGES" = "$(printf 'A\t%s' "$FPATH")" ] || [ "$CHANGES" = "$(printf 'M\t%s' "$FPATH")" ] || fail "unexpected change: $CHANGES"
     C=$($G "${ID[@]}" commit-tree "$TREE" -p "$MAIN" -p "$HEAD_SHA" -m "$MSG") || fail "cannot commit"
-    if OUT=$(writer_transport $G -c push.negotiate=true push -q origin "$C:refs/heads/main" 2>&1); then echo "$C"; exit 0; fi
+    if OUT=$(writer_transport timeout -k 5 "$PUSH_TIMEOUT" $G -c push.negotiate=true push -q origin "$C:refs/heads/main" 2>&1); then echo "$C"; exit 0
+    else PRC=$?; [[ $PRC == 124 || $PRC == 137 ]] && OUT+=" (push timed out after ${PUSH_TIMEOUT} s)"; fi
+    if [[ $OUT == *"push timed out after"* ]]; then
+      # Never fall through to the single-parent push after a timeout: the two-parent push may still land.
+      if refs_landed "$C"; then echo "$C"; exit 0; fi
+      echo "push: timed out, retrying on the live main" >&2
+      flock -u 8; sleep 10; continue
+    fi
     if [[ $OUT == *"$REFS_FAIL"* ]]; then
       if refs_landed "$C"; then echo "$C"; exit 0; fi
       echo "push: GitHub ref update failed, retrying" >&2
@@ -113,7 +124,8 @@ merge_alone() {
     echo "two-parent push refused: ${OUT:0:200}" >&2
     C=$($G "${ID[@]}" commit-tree "$TREE" -p "$MAIN" -m "$MSG") || fail "cannot commit"
     writer_pacing_ready || fail "writer cooldown" 3
-    if OUT=$(writer_transport $G push -q origin "$C:refs/heads/main" 2>&1); then
+    if OUT=$(writer_transport timeout -k 5 "$PUSH_TIMEOUT" $G push -q origin "$C:refs/heads/main" 2>&1) ||
+       { PRC=$?; [[ $PRC == 124 || $PRC == 137 ]] && refs_landed "$C"; }; then
       gh api -X PATCH "repos/$REPO/pulls/$PR" -f state=closed >/dev/null 2>&1 || true
       echo "$C"; exit 0
     fi
@@ -351,8 +363,8 @@ prepare_group() {
         { [ "$SRC" != - ] && [ -d "$SRC" ] && $G fetch -q --no-tags --depth 1 "file://$SRC" "refs/oma/req/$P" 2>/dev/null; } || HEADS+=("refs/pull/$P/head")
       done
     fi
-    $G fetch -q --no-tags --depth 1 origin "+refs/heads/main:refs/oma/main" "${HEADS[@]}" 2>/dev/null \
-      || $G fetch -q --no-tags --depth 1 origin "+refs/heads/main:refs/oma/main" || return 1
+    timeout -k 5 "$FETCH_TIMEOUT" $G fetch -q --no-tags --depth 1 origin "+refs/heads/main:refs/oma/main" "${HEADS[@]}" 2>/dev/null \
+      || timeout -k 5 "$FETCH_TIMEOUT" $G fetch -q --no-tags --depth 1 origin "+refs/heads/main:refs/oma/main" || return 1
   fi
   MAIN=$($G rev-parse refs/oma/main); TIP=$MAIN; T1=$(date +%s.%N)
   BUILDER=index
@@ -548,13 +560,14 @@ lead() {
       elif [[ ${OMA_WRITER_SPACING:-} == 1 ]]; then
         # An ambiguous response has consumed this window. Leave the original
         # rows for review instead of opening a second transport.
-        if ! OUT=$(writer_transport env "${push_env[@]}" $G "${push_context[@]}" -c push.negotiate=true push -q origin "$TIP:refs/heads/main" 2>&1); then
+        if ! OUT=$(writer_transport timeout -k 5 "$PUSH_TIMEOUT" env "${push_env[@]}" $G "${push_context[@]}" -c push.negotiate=true push -q origin "$TIP:refs/heads/main" 2>&1); then
           finish_group DEFER
           return 0
         fi
       else
-        OUT=$(env "${push_env[@]}" $G "${push_context[@]}" -c push.negotiate=true push -q origin "$TIP:refs/heads/main" 2>&1) || recover_group_transport ||
-          { [[ $OUT == *"$REFS_FAIL"* ]] && refs_landed "$TIP" && transfer_note=" refs-confirmed"; } || publish_status=1
+        OUT=$(timeout -k 5 "$PUSH_TIMEOUT" env "${push_env[@]}" $G "${push_context[@]}" -c push.negotiate=true push -q origin "$TIP:refs/heads/main" 2>&1) ||
+          { PRC=$?; [[ $PRC == 124 || $PRC == 137 ]] && OUT+=" (push timed out after ${PUSH_TIMEOUT} s)"; false; } || recover_group_transport ||
+          { [[ $OUT == *"$REFS_FAIL"* || $OUT == *"push timed out after"* ]] && refs_landed "$TIP" && transfer_note=" refs-confirmed"; } || publish_status=1
       fi
       if (( publish_status == 0 )); then
         date +%s > /tmp/oma-last-group-push
@@ -611,15 +624,31 @@ finish_group() {
   done
 }
 
+# Wait for the main lock in short slices and look for this request's result between them. The leader writes each
+# result atomically (mv), so it can be read without the lock. Before, a slot whose merge had just landed still waited
+# for the lock to read its result, and a new leader that took the lock first held it through the whole next push gap
+# (1 Dec: at 300 s that came within ~90 s of the 900 s worker limit; landed merges then timed out and were redone).
+# 0: lock held; 1: result ready without the lock; 2: no lock and no result after 900 s.
+wait_main_lock() {
+  local waited=0
+  until flock -w 5 8; do
+    [ -f "$Q/res/$RID" ] && return 1
+    waited=$(( waited + 5 ))
+    (( waited < 900 )) || return 2
+  done
+  return 0
+}
 for (( ROUND=1; ROUND<=12; ROUND++ )); do
-  if ! flock -w 900 8; then
+  wait_main_lock; GOT=$?
+  if (( GOT == 2 )); then
     [[ $RID != *.handoff ]] || fail "handed-off review is still waiting for the writer" 3
     rm -f "$Q/req/$RID"; fail "main locked"
   fi
-  [ -f "$Q/res/$RID" ] || lead
+  LOCKED=0
+  if (( GOT == 0 )); then LOCKED=1; [ -f "$Q/res/$RID" ] || lead; fi
   if [ -f "$Q/res/$RID" ]; then
     IFS=$'\t' read -r S X < "$Q/res/$RID"; rm -f "$Q/res/$RID"
-    flock -u 8
+    (( LOCKED )) && flock -u 8
     if [[ $RID == *.handoff ]]; then
       case "$S" in JOURNALED|RULE) ;; *) fail "handed-off review needs the ordinary retry queue" 3 ;; esac
     fi
@@ -632,7 +661,7 @@ for (( ROUND=1; ROUND<=12; ROUND++ )); do
       *) merge_alone ;;
     esac
   fi
-  flock -u 8
+  (( LOCKED )) && flock -u 8
   if [[ ${OMA_WRITER_SPACING:-} == 1 ]]; then
     # The outer verdict timeout bounds a wait. Keep the registered request
     # while another publisher owns this window, without occupying its lock.
